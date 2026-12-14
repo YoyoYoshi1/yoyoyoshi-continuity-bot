@@ -154,7 +154,7 @@ MY_GUILD = discord.Object(id=GUILD_ID)
 
 K_FACTOR = 32
 MIN_MATCHES = 5
-MAX_SCORE = 60
+MAX_SCORE = 64
 DATA_FILE = "vs_data.json"
 GP_DATA_FILE = "gp_data.json"
 # Optional persistent Railway volume path; the default is local to the bot process.
@@ -345,6 +345,14 @@ def is_excluded_vs_result(content):
     return bool(VS_NONCOMPETITIVE_PATTERN.search(content or ""))
 
 
+def valid_vs_scores(scores):
+    """Validate a complete 16-track VS scoreboard."""
+    n = len(scores)
+    return (n in (3, 4)
+            and sum(scores.values()) == 16 * n * (n + 1) // 2
+            and all(16 <= score <= 16 * n for score in scores.values()))
+
+
 def parse_vs_message(content, message=None):
     # Retain the original ranked-mention extraction, but do not import an
     # explicitly noncompetitive result even when it contains "Ranked".
@@ -384,7 +392,7 @@ def parse_vs_message(content, message=None):
 
         scores[player_name] = score
 
-    if len(scores) not in (3, 4):
+    if not valid_vs_scores(scores):
         return None
 
     placements = sorted(
@@ -434,9 +442,9 @@ def vs_legacy_name(raw):
 
 
 def parse_vs_legacy_message(content, message=None):
-    """Parse 3-/4-player, 16-race plain-text VS scoreboards with total 96.
+    """Parse 3-/4-player, 16-race plain-text VS scoreboards with format-specific totals.
 
-    Requiring exactly 96 points and a full, consecutive set of player rows
+    Requiring the correct point total and a full, consecutive set of player rows
     prevents chat messages and GP cup scores from becoming VS matches.
     Two-player and nonstandard scoreboards stay manual-review only.
     """
@@ -474,11 +482,11 @@ def parse_vs_legacy_message(content, message=None):
             continue
         rows.append((name, score))
         if len(rows) == 4:
-            if len({p for p, _ in rows}) == 4 and sum(v for _, v in rows) == 96:
+            if len({p for p, _ in rows}) == 4 and valid_vs_scores(dict(rows)):
                 scores = dict(rows)
                 return {"scores": scores, "placements": sorted(scores.items(), key=lambda x: -x[1])}
             rows = []
-    if len(rows) == 3 and len({p for p, _ in rows}) == 3 and sum(v for _, v in rows) == 96:
+    if len(rows) == 3 and len({p for p, _ in rows}) == 3 and valid_vs_scores(dict(rows)):
         scores = dict(rows)
         return {"scores": scores, "placements": sorted(scores.items(), key=lambda x: -x[1])}
     return None
@@ -2774,6 +2782,54 @@ async def on_ready():
         stream_tracker_started = True
 
 
+async def reconcile_vs_scoreboard(message):
+    """Keep the stored match, Elo and this bot's checkmark in sync."""
+    message_id = str(message.id)
+    match = parse_vs_message_with_legacy(message.content.strip(), message)
+    if match:
+        try:
+            normalize_vs_match_players(match)
+        except ValueError:
+            match = None
+    existing = [m for m in matches if str(m.get("message_id")) == message_id]
+    if existing and (not match or len(existing) != 1 or existing[0]["scores"] != match["scores"]):
+        matches[:] = [m for m in matches if str(m.get("message_id")) != message_id]
+        processed_message_ids.discard(message_id)
+        if match:
+            matches.append(attach_metadata(match, message))
+        mark_vs_processed(message.id, save=False)
+        rebuild_vs_state_from_matches(save=True)
+    elif match and not existing:
+        processed_message_ids.discard(message_id)
+        record_vs_match(match, message=message, save=False)
+        rebuild_vs_state_from_matches(save=True)
+    elif not match:
+        mark_vs_processed(message.id)
+
+    try:
+        if match:
+            await message.add_reaction("✅")
+        elif any(str(r.emoji) == "✅" and r.me for r in message.reactions):
+            await message.remove_reaction("✅", client.user)
+    except discord.HTTPException as exc:
+        print(f"VS checkmark sync failed for {message_id}: {exc}")
+
+
+@client.event
+async def on_raw_message_edit(payload):
+    # Raw edits also cover messages outside Discord's local message cache.
+    if payload.channel_id not in VS_RESULT_CHANNEL_IDS or "content" not in payload.data:
+        return
+    try:
+        channel = client.get_channel(payload.channel_id) or await client.fetch_channel(payload.channel_id)
+        message = await channel.fetch_message(payload.message_id)
+    except discord.HTTPException as exc:
+        print(f"VS edited message fetch failed: {exc}")
+        return
+    if message.author != client.user:
+        await reconcile_vs_scoreboard(message)
+
+
 @client.event
 async def on_message(message):
     if message.author == client.user:
@@ -2818,15 +2874,7 @@ async def on_message(message):
             await message.channel.send(format_vs_stats())
             return
 
-        match = parse_vs_message_with_legacy(content, message)
-
-        if match:
-            recorded = record_vs_match(match, message=message)
-
-            if recorded:
-                await message.add_reaction("✅")
-        else:
-            mark_vs_processed(message.id)
+        await reconcile_vs_scoreboard(message)
 
         return
 
