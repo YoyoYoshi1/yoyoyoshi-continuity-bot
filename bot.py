@@ -17,6 +17,8 @@ from urllib.parse import urljoin
 from collections import defaultdict
 from datetime import datetime, timezone
 import threading
+import asyncio
+import shutil
 
 from flask import Flask, jsonify, send_file
 
@@ -211,6 +213,8 @@ player_stats = defaultdict(lambda: {
 })
 last_message_id = None
 processed_message_ids = set()
+vs_startup_complete = asyncio.Event()
+vs_reconcile_lock = asyncio.Lock()
 
 gp_matches = []
 gp_ratings = defaultdict(lambda: 1000)
@@ -560,8 +564,10 @@ def save_vs_data():
         "processed_message_ids": sorted(processed_message_ids)
     }
 
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    temp_file = DATA_FILE + ".tmp"
+    with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    os.replace(temp_file, DATA_FILE)
 
 
 def load_vs_data():
@@ -2331,59 +2337,109 @@ commands_synced = False
 # MK64 history import
 # -----------------------------
 
+def validated_vs_match(message):
+    """Apply the same current eligibility rules to historical and live reports."""
+    match = parse_vs_message_with_legacy(message.content.strip(), message)
+    if match:
+        try:
+            normalize_vs_match_players(match)
+        except ValueError:
+            return None
+    return match
+
+
+async def remove_invalid_vs_checkmark(message):
+    """Remove only this bot's acceptance reaction, never other users' reactions."""
+    if any(str(r.emoji) == "✅" and r.me for r in message.reactions):
+        try:
+            await message.remove_reaction("✅", client.user)
+            return True
+        except discord.HTTPException as exc:
+            print(f"VS checkmark removal failed for {message.id}: {exc}")
+    return False
+
+
 async def import_vs_history_for_channel(channel_id):
-    global last_message_id
+    # Stage each complete scan before changing stored data. An inaccessible or
+    # partially scanned channel is not evidence that its existing results fail.
+    try:
+        channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
+        print(f"Scanning VS history in #{channel.name}...")
+        reviewed = {}
+        invalid_checked = []
+        async for msg in channel.history(limit=None, oldest_first=True):
+            if msg.author == client.user:
+                continue
+            message_id = str(msg.id)
+            match = validated_vs_match(msg)
+            reviewed[message_id] = attach_metadata(match, msg) if match else None
+            if not match and any(str(r.emoji) == "✅" and r.me for r in msg.reactions):
+                invalid_checked.append(msg)
+    except discord.HTTPException as exc:
+        print(f"VS channel {channel_id} scan failed; existing results preserved: {exc}")
+        return [], []
 
-    channel = client.get_channel(channel_id)
-
-    if channel is None:
-        print(f"ERROR: VS channel not found: {channel_id}")
-        return
-
-    scanned = 0
-    parsed = 0
-    rejected = 0
-    existing_match_ids = {str(m.get("message_id")) for m in matches if m.get("message_id")}
-
-    print(f"Scanning VS history in #{channel.name}...")
-
-    async for msg in channel.history(
-        limit=None,
-        oldest_first=True
-    ):
-        if msg.author == client.user:
+    # Keep manual/event records and records from unreviewed messages intact.
+    # Revalidate every accessible Discord result, including already-processed IDs.
+    kept = []
+    removed = []
+    existing = {}
+    for old in matches:
+        mid = str(old.get("message_id"))
+        if old.get("source_id") or mid not in reviewed:
+            kept.append(old)
             continue
+        existing.setdefault(mid, []).append(old)
 
-        scanned += 1
-
-        # Older rejected messages must be reconsidered after parser upgrades.
-        # Existing imported matches remain protected from duplicate import.
-        if str(msg.id) in existing_match_ids:
-            continue
-
-        match = parse_vs_message_with_legacy(msg.content, msg)
-
-        if match:
-            # Existing rejected IDs were marked processed by older bot versions.
-            # Unmark only the current message after successfully parsing it.
-            processed_message_ids.discard(str(msg.id))
-            if record_vs_match(match, message=msg, save=False):
-                parsed += 1
+    added = updated = 0
+    for mid, current in reviewed.items():
+        prior = existing.get(mid, [])
+        if current is None:
+            removed.extend(prior)
+        elif len(prior) == 1 and prior[0].get("scores") == current["scores"]:
+            kept.append(prior[0])
         else:
-            rejected += 1
-            mark_vs_processed(msg.id, save=False)
+            kept.append(current)
+            if prior:
+                updated += 1
+                removed.extend(prior)
+            else:
+                added += 1
+        processed_message_ids.add(mid)
 
-    save_vs_data()
+    matches[:] = kept
+    print(f"VS #{channel.name}: reviewed={len(reviewed)}, new={added}, "
+          f"updated={updated}, removed/replaced={len(removed)}, "
+          f"invalid checkmarks={len(invalid_checked)}")
+    return invalid_checked, removed
 
-    print(f"VS history scan complete for #{channel.name}.")
-    print(f"Scanned: {scanned}")
-    print(f"Parsed matches: {parsed}")
-    print(f"Rejected messages: {rejected}")
-    print(f"Saved matches: {len(matches)}")
 
 async def import_vs_history():
+    pending_unchecks = []
+    removed_records = []
     for channel_id in VS_RESULT_CHANNEL_IDS:
-        await import_vs_history_for_channel(channel_id)
+        invalid_checked, removed = await import_vs_history_for_channel(channel_id)
+        pending_unchecks.extend(invalid_checked)
+        removed_records.extend(removed)
+
+    # Persist removed/replaced records before saving the recalculated rankings.
+    if removed_records:
+        audit = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)),
+                             "vs_cleanup_audit.jsonl")
+        with open(audit, "a", encoding="utf-8") as f:
+            for match in removed_records:
+                f.write(json.dumps({"reviewed_at": datetime.now(timezone.utc).isoformat(),
+                                    "record": match}) + "\n")
+    import_manual_vs_results(save=False)
+    rebuild_vs_state_from_matches(save=True)
+
+    # Only change Discord reactions after the corrected rankings are saved.
+    unchecked = 0
+    for message in pending_unchecks:
+        unchecked += await remove_invalid_vs_checkmark(message)
+    print(f"VS historical cleanup complete: {len(removed_records)} records removed/replaced; "
+          f"{unchecked}/{len(pending_unchecks)} invalid checkmarks removed; "
+          f"{len(matches)} matches retained.")
 
 
 def possible_gp_ledger_overlap(match, message, window_seconds=600):
@@ -2740,34 +2796,38 @@ async def on_ready():
         for cmd in synced:
             print(f"- /{cmd.name}")
 
-    if not vs_history_imported:
-        load_vs_data()
-        print(f"Loaded {len(matches)} MK64 VS matches.")
+    async with vs_reconcile_lock:
+        if not vs_history_imported:
+            load_vs_data()
+            print(f"Loaded {len(matches)} MK64 VS matches.")
 
-        try:
-            channel = await client.fetch_channel(MK64_VS_CHANNEL_ID)
-            print("FETCHED VS CHANNEL:", channel, channel.id)
-        except Exception as e:
-            print("FETCH CHANNEL ERROR:", repr(e))
+            try:
+                channel = await client.fetch_channel(MK64_VS_CHANNEL_ID)
+                print("FETCHED VS CHANNEL:", channel, channel.id)
+            except Exception as e:
+                print("FETCH CHANNEL ERROR:", repr(e))
 
-        # Keep an untouched backup before the first historical VS recovery scan.
-        # Existing manual/event data and GP records remain unchanged.
-        vs_backup_file = os.path.join(
-            os.path.dirname(os.path.abspath(DATA_FILE)),
-            "vs_data.pre_legacy_recovery.json",
-        )
-        if os.path.isfile(DATA_FILE) and not os.path.exists(vs_backup_file):
-            import shutil
-            shutil.copy2(DATA_FILE, vs_backup_file)
-            print(f"Saved VS pre-recovery backup: {vs_backup_file}")
+            # Keep an untouched backup before the first historical VS recovery scan.
+            # Existing manual/event data and GP records remain unchanged.
+            vs_backup_file = os.path.join(
+                os.path.dirname(os.path.abspath(DATA_FILE)),
+                "vs_data.pre_legacy_recovery.json",
+            )
+            if os.path.isfile(DATA_FILE) and not os.path.exists(vs_backup_file):
+                shutil.copy2(DATA_FILE, vs_backup_file)
+                print(f"Saved VS pre-recovery backup: {vs_backup_file}")
 
-        await import_vs_history()
-        import_manual_vs_results(save=False)
+            cleanup_backup = os.path.join(
+                os.path.dirname(os.path.abspath(DATA_FILE)),
+                "vs_data.pre_retroactive_cleanup.json",
+            )
+            if os.path.isfile(DATA_FILE) and not os.path.exists(cleanup_backup):
+                shutil.copy2(DATA_FILE, cleanup_backup)
+                print(f"Saved VS pre-cleanup backup: {cleanup_backup}")
 
-        # Recalculate the full stored VS history with score-aware tie handling.
-        rebuild_vs_state_from_matches(save=True)
-
-        vs_history_imported = True
+            await import_vs_history()
+            vs_history_imported = True
+            vs_startup_complete.set()
 
     if not gp_history_imported:
         load_gp_data()
@@ -2783,14 +2843,22 @@ async def on_ready():
 
 
 async def reconcile_vs_scoreboard(message):
+    """Serialize live changes and wait for the historical rebuild to finish."""
+    await vs_startup_complete.wait()
+    async with vs_reconcile_lock:
+        # Re-fetch after waiting so queued edits cannot restore stale content.
+        try:
+            current = await message.channel.fetch_message(message.id)
+        except discord.HTTPException as exc:
+            print(f"VS live message fetch failed for {message.id}: {exc}")
+            return
+        await reconcile_current_vs_scoreboard(current)
+
+
+async def reconcile_current_vs_scoreboard(message):
     """Keep the stored match, Elo and this bot's checkmark in sync."""
     message_id = str(message.id)
-    match = parse_vs_message_with_legacy(message.content.strip(), message)
-    if match:
-        try:
-            normalize_vs_match_players(match)
-        except ValueError:
-            match = None
+    match = validated_vs_match(message)
     existing = [m for m in matches if str(m.get("message_id")) == message_id]
     if existing and (not match or len(existing) != 1 or existing[0]["scores"] != match["scores"]):
         matches[:] = [m for m in matches if str(m.get("message_id")) != message_id]
@@ -2852,6 +2920,7 @@ async def on_message(message):
         return
 
     if message.channel.id in VS_RESULT_CHANNEL_IDS:
+        await vs_startup_complete.wait()
         if content == "!leaderboard":
             mark_vs_processed(message.id)
             await message.channel.send(format_vs_leaderboard(10))
