@@ -156,8 +156,8 @@ MY_GUILD = discord.Object(id=GUILD_ID)
 
 K_FACTOR = 32
 MIN_MATCHES = 5
-MAX_SCORE = 64
-DATA_FILE = "vs_data.json"
+MAX_SCORE = 48
+DATA_FILE = os.getenv("VS_DATA_FILE", "vs_data.json")
 GP_DATA_FILE = "gp_data.json"
 # Optional persistent Railway volume path; the default is local to the bot process.
 GP_REJECTED_AUDIT_FILE = os.getenv("GP_REJECTED_AUDIT_FILE", "gp_rejected_audit.json")
@@ -350,25 +350,24 @@ def is_excluded_vs_result(content):
 
 
 def valid_vs_scores(scores):
-    """Validate a complete 16-track VS scoreboard."""
+    """MK64 Switch: 3/2/1/0 per race; both 3P and 4P total 96."""
     n = len(scores)
     return (n in (3, 4)
-            and sum(scores.values()) == 16 * n * (n + 1) // 2
-            and all(16 <= score <= 16 * n for score in scores.values()))
+            and all(type(score) is int for score in scores.values())
+            and sum(scores.values()) == 96
+            and all((16 if n == 3 else 0) <= score <= 48
+                    for score in scores.values()))
 
 
-def parse_vs_message(content, message=None):
+def parse_vs_message(content, message=None, require_valid=True):
     # Retain the original ranked-mention extraction, but do not import an
     # explicitly noncompetitive result even when it contains "Ranked".
     if is_excluded_vs_result(content):
         return None
     text = content.replace("\n", " ")
 
-    if "ranked" not in text.lower():
-        return None
-
     mention_pattern = re.compile(
-        r"<@!?(?P<id>\d+)>\s*(?P<score>\d{1,2})"
+        r"<@!?(?P<id>\d+)>\s*(?P<score>\d+)(?!\d)"
     )
 
     mention_names = {}
@@ -383,7 +382,7 @@ def parse_vs_message(content, message=None):
         user_id = match.group("id")
         score = int(match.group("score"))
 
-        if score > MAX_SCORE:
+        if require_valid and score > MAX_SCORE:
             return None
 
         player_name = normalize_name(user_id) if user_id in ALIASES else mention_names.get(
@@ -396,7 +395,7 @@ def parse_vs_message(content, message=None):
 
         scores[player_name] = score
 
-    if not valid_vs_scores(scores):
+    if len(scores) not in (3, 4) or (require_valid and not valid_vs_scores(scores)):
         return None
 
     placements = sorted(
@@ -445,7 +444,7 @@ def vs_legacy_name(raw):
     return VS_LEGACY_NAME_ALIASES.get(normal, normal)
 
 
-def parse_vs_legacy_message(content, message=None):
+def parse_vs_legacy_message(content, message=None, require_valid=True):
     """Parse 3-/4-player, 16-race plain-text VS scoreboards with format-specific totals.
 
     Requiring the correct point total and a full, consecutive set of player rows
@@ -465,7 +464,7 @@ def parse_vs_legacy_message(content, message=None):
             continue
         # Match a player and their score at the start of the line. Names may
         # include Discord @mentions, slashes, punctuation, and spaces.
-        m = re.match(r"^(?:[-*]\s*)?(?P<name>@?[^\n]+?)\s*(?:\s-\s*|\s+|-(?=\d))(?P<score>\d{1,2})(?=\s|$|[!:])", line)
+        m = re.match(r"^(?:[-*]\s*)?(?P<name>@?[^\n]+?)\s*(?:\s-\s*|\s+|-(?=\d))(?P<score>\d+)(?=\s|$|[!:])", line)
         if not m:
             if rows and len(rows) < 4:
                 rows = []
@@ -481,16 +480,16 @@ def parse_vs_legacy_message(content, message=None):
             rows = []
             continue
         score = int(m.group("score"))
-        if score > MAX_SCORE:
+        if require_valid and score > MAX_SCORE:
             rows = []
             continue
         rows.append((name, score))
         if len(rows) == 4:
-            if len({p for p, _ in rows}) == 4 and valid_vs_scores(dict(rows)):
+            if len({p for p, _ in rows}) == 4 and (not require_valid or valid_vs_scores(dict(rows))):
                 scores = dict(rows)
                 return {"scores": scores, "placements": sorted(scores.items(), key=lambda x: -x[1])}
             rows = []
-    if len(rows) == 3 and len({p for p, _ in rows}) == 3 and valid_vs_scores(dict(rows)):
+    if len(rows) == 3 and len({p for p, _ in rows}) == 3 and (not require_valid or valid_vs_scores(dict(rows))):
         scores = dict(rows)
         return {"scores": scores, "placements": sorted(scores.items(), key=lambda x: -x[1])}
     return None
@@ -2348,98 +2347,188 @@ def validated_vs_match(message):
     return match
 
 
-async def remove_invalid_vs_checkmark(message):
-    """Remove only this bot's acceptance reaction, never other users' reactions."""
-    if any(str(r.emoji) == "✅" and r.me for r in message.reactions):
-        try:
-            await message.remove_reaction("✅", client.user)
-            return True
-        except discord.HTTPException as exc:
-            print(f"VS checkmark removal failed for {message.id}: {exc}")
-    return False
+def vs_recovery_key(record):
+    if record.get("source_id"):
+        return ("manual", str(record["source_id"]))
+    if record.get("message_id"):
+        return ("discord", str(record["message_id"]))
+    return ("other", json.dumps(record, sort_keys=True))
+
+
+def recover_vs_history():
+    """Merge pre-cleanup history, never overwrite it or drop newer records.
+
+    A backup is authoritative for identities/scores at the time of the failed
+    migration; current Discord content is checked separately below. Audit is
+    a fallback for missing backup entries, not a replacement for the backup.
+    """
+    directory = os.path.dirname(os.path.abspath(DATA_FILE))
+    backup = os.getenv("VS_RECOVERY_BACKUP", os.path.join(directory,
+                       "vs_data.pre_retroactive_cleanup.json"))
+    audit = os.path.join(directory, "vs_cleanup_audit.jsonl")
+    recovered = {}
+    if os.path.isfile(backup):
+        with open(backup, encoding="utf-8") as f:
+            data = json.load(f)
+        for record in data.get("matches", []):
+            recovered.setdefault(vs_recovery_key(record), record)
+        print(f"VS recovery: loaded {len(recovered)} backup records from {backup}")
+    if os.path.isfile(audit):
+        with open(audit, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    record = json.loads(line)["record"]
+                    recovered.setdefault(vs_recovery_key(record), record)
+                except (ValueError, KeyError, TypeError):
+                    print("VS recovery: skipped unreadable audit line")
+    # Keep new results which did not exist before the faulty cleanup.
+    for record in matches:
+        recovered.setdefault(vs_recovery_key(record), record)
+    before = len(matches)
+    matches[:] = list(recovered.values())
+    for record in matches:
+        normalize_vs_match_players(record)
+    print(f"VS recovery: {before} current -> {len(matches)} merged records")
+    if not os.path.isfile(backup) and not os.path.isfile(audit):
+        print("VS recovery: no pre-cleanup backup/audit found; Discord scan is the fallback. "
+              "Supply the original backup if counts are unexpectedly low.")
+
+
+def explicitly_invalid_vs_scoreboard(message):
+    """Recognize a complete typed scoreboard which violates score criteria.
+
+    A missing/ambiguous parse is not proof. Do not infer scores from an image.
+    """
+    raw = (parse_vs_message(message.content, message, require_valid=False)
+           or parse_vs_legacy_message(message.content, message, require_valid=False))
+    return raw is not None and not valid_vs_scores(raw["scores"])
+
+
+def historical_vs_decision(message, prior):
+    """Only positive evidence of exclusion/invalid stored scores can delete history.
+
+    A parser failure or changed display name is not evidence of invalidity.
+    Keep original identities when a valid stored scoreboard is reparsed.
+    """
+    if is_excluded_vs_result(message.content):
+        return None, "explicit noncompetitive label"
+    current = validated_vs_match(message)
+    if not current and explicitly_invalid_vs_scoreboard(message):
+        return None, "complete typed scoreboard fails scoring criteria"
+    if prior and valid_vs_scores(prior.get("scores", {})):
+        # For an edited message, accept a complete, valid replacement; otherwise
+        # preserve original historical identity/score associations.
+        if (current and getattr(message, "edited_at", None)
+                and set(current["scores"]) == set(prior["scores"])
+                and current["scores"] != prior["scores"]):
+            return attach_metadata(current, message), "edited valid scoreboard"
+        return prior, "preserved valid stored scoreboard"
+    if current:
+        return attach_metadata(current, message), "valid parsed scoreboard"
+    if prior:
+        return None, "stored scoreboard fails the 96-point rule or score bounds"
+    return None, "not parsed"
 
 
 async def import_vs_history_for_channel(channel_id):
-    # Stage each complete scan before changing stored data. An inaccessible or
-    # partially scanned channel is not evidence that its existing results fail.
     try:
         channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
         print(f"Scanning VS history in #{channel.name}...")
         reviewed = {}
-        invalid_checked = []
         async for msg in channel.history(limit=None, oldest_first=True):
-            if msg.author == client.user:
-                continue
-            message_id = str(msg.id)
-            match = validated_vs_match(msg)
-            reviewed[message_id] = attach_metadata(match, msg) if match else None
-            if not match and any(str(r.emoji) == "✅" and r.me for r in msg.reactions):
-                invalid_checked.append(msg)
+            if msg.author != client.user:
+                reviewed[str(msg.id)] = msg
     except discord.HTTPException as exc:
         print(f"VS channel {channel_id} scan failed; existing results preserved: {exc}")
         return [], []
-
-    # Keep manual/event records and records from unreviewed messages intact.
-    # Revalidate every accessible Discord result, including already-processed IDs.
-    kept = []
-    removed = []
+    kept, removed, changes = [], [], []
     existing = {}
     for old in matches:
         mid = str(old.get("message_id"))
         if old.get("source_id") or mid not in reviewed:
             kept.append(old)
-            continue
-        existing.setdefault(mid, []).append(old)
-
-    added = updated = 0
-    for mid, current in reviewed.items():
-        prior = existing.get(mid, [])
-        if current is None:
-            removed.extend(prior)
-        elif len(prior) == 1 and prior[0].get("scores") == current["scores"]:
-            kept.append(prior[0])
         else:
-            kept.append(current)
-            if prior:
-                updated += 1
-                removed.extend(prior)
-            else:
+            existing.setdefault(mid, []).append(old)
+    added = 0
+    for mid, msg in reviewed.items():
+        prior = existing.get(mid, [])
+        record, reason = historical_vs_decision(msg, prior[0] if prior else None)
+        if record:
+            kept.append(record)
+            if not prior:
                 added += 1
+        for old in prior:
+            if old is not record:
+                removed.append({"record": old, "reason": reason})
+        has_check = any(str(r.emoji) == "✅" and r.me for r in msg.reactions)
+        # Unknown messages are not automatically invalid. Remove a check only
+        # with affirmative evidence; restore missing checks on accepted results.
+        if record and not has_check:
+            changes.append((channel_id, msg.id, True))
+        elif not record and has_check and (prior or is_excluded_vs_result(msg.content) or explicitly_invalid_vs_scoreboard(msg)):
+            changes.append((channel_id, msg.id, False))
         processed_message_ids.add(mid)
-
+    # Fail closed against another mass-deletion incident.
+    prior_count = len(existing)
+    kept_ids = {str(record.get("message_id")) for record in kept}
+    deletions = sum(mid not in kept_ids for mid in existing)
+    if deletions > 20 and deletions > 0.10 * prior_count:
+        print(f"VS #{channel.name}: SAFETY STOP: {deletions}/{prior_count} historical IDs "
+              "would be deleted; existing records and reactions preserved.")
+        return [], []
     matches[:] = kept
     print(f"VS #{channel.name}: reviewed={len(reviewed)}, new={added}, "
-          f"updated={updated}, removed/replaced={len(removed)}, "
-          f"invalid checkmarks={len(invalid_checked)}")
-    return invalid_checked, removed
+          f"removed/replaced={len(removed)}, reaction changes={len(changes)}")
+    return changes, removed
+
+
+async def sync_historical_vs_reactions(changes):
+    """Throttle Discord writes; recheck the stored result before each change."""
+    success = failed = 0
+    for channel_id, message_id, accepted in changes:
+        try:
+            async with vs_reconcile_lock:
+                channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
+                msg = await channel.fetch_message(message_id)
+                stored = next((m for m in matches if not m.get("source_id") and str(m.get("message_id")) == str(message_id)), None)
+                # A live edit may have changed the desired reaction since scan.
+                if bool(stored) != accepted:
+                    continue
+                if accepted and is_excluded_vs_result(msg.content):
+                    continue
+                has_check = any(str(r.emoji) == "✅" and r.me for r in msg.reactions)
+                if accepted and not has_check:
+                    await msg.add_reaction("✅")
+                elif not accepted and has_check:
+                    await msg.remove_reaction("✅", client.user)
+                success += 1
+        except discord.HTTPException as exc:
+            failed += 1
+            print(f"VS reaction repair failed for {message_id}: {exc}")
+            if exc.status == 429:
+                await asyncio.sleep(5)
+        await asyncio.sleep(1.25)
+    print(f"VS historical reaction repair: {success} synced, {failed} failed")
 
 
 async def import_vs_history():
-    pending_unchecks = []
-    removed_records = []
+    changes, removed_records = [], []
     for channel_id in VS_RESULT_CHANNEL_IDS:
-        invalid_checked, removed = await import_vs_history_for_channel(channel_id)
-        pending_unchecks.extend(invalid_checked)
+        pending, removed = await import_vs_history_for_channel(channel_id)
+        changes.extend(pending)
         removed_records.extend(removed)
-
-    # Persist removed/replaced records before saving the recalculated rankings.
     if removed_records:
         audit = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)),
-                             "vs_cleanup_audit.jsonl")
+                             "vs_cleanup_corrected_audit.jsonl")
         with open(audit, "a", encoding="utf-8") as f:
-            for match in removed_records:
-                f.write(json.dumps({"reviewed_at": datetime.now(timezone.utc).isoformat(),
-                                    "record": match}) + "\n")
+            for item in removed_records:
+                f.write(json.dumps({"reviewed_at": datetime.now(timezone.utc).isoformat(), **item}) + "\n")
     import_manual_vs_results(save=False)
     rebuild_vs_state_from_matches(save=True)
-
-    # Only change Discord reactions after the corrected rankings are saved.
-    unchecked = 0
-    for message in pending_unchecks:
-        unchecked += await remove_invalid_vs_checkmark(message)
-    print(f"VS historical cleanup complete: {len(removed_records)} records removed/replaced; "
-          f"{unchecked}/{len(pending_unchecks)} invalid checkmarks removed; "
-          f"{len(matches)} matches retained.")
+    print(f"VS corrected historical cleanup complete: {len(removed_records)} records removed/replaced; "
+          f"{len(matches)} matches retained; {len(changes)} reactions queued.")
+    if changes:
+        asyncio.create_task(sync_historical_vs_reactions(changes))
 
 
 def possible_gp_ledger_overlap(match, message, window_seconds=600):
@@ -2817,15 +2906,17 @@ async def on_ready():
                 shutil.copy2(DATA_FILE, vs_backup_file)
                 print(f"Saved VS pre-recovery backup: {vs_backup_file}")
 
-            cleanup_backup = os.path.join(
-                os.path.dirname(os.path.abspath(DATA_FILE)),
-                "vs_data.pre_retroactive_cleanup.json",
-            )
-            if os.path.isfile(DATA_FILE) and not os.path.exists(cleanup_backup):
-                shutil.copy2(DATA_FILE, cleanup_backup)
-                print(f"Saved VS pre-cleanup backup: {cleanup_backup}")
-
+            recovery_marker = DATA_FILE + ".scoring_recovery_v2.done"
+            if not os.path.exists(recovery_marker):
+                if os.path.isfile(DATA_FILE):
+                    damaged_backup = DATA_FILE + ".before_scoring_repair.json"
+                    if not os.path.exists(damaged_backup):
+                        shutil.copy2(DATA_FILE, damaged_backup)
+                recover_vs_history()
             await import_vs_history()
+            if not os.path.exists(recovery_marker):
+                with open(recovery_marker, "w", encoding="utf-8") as f:
+                    f.write(datetime.now(timezone.utc).isoformat())
             vs_history_imported = True
             vs_startup_complete.set()
 
@@ -2860,6 +2951,12 @@ async def reconcile_current_vs_scoreboard(message):
     message_id = str(message.id)
     match = validated_vs_match(message)
     existing = [m for m in matches if str(m.get("message_id")) == message_id]
+    if (existing and not match and not is_excluded_vs_result(message.content)
+            and valid_vs_scores(existing[0].get("scores", {}))
+            and not explicitly_invalid_vs_scoreboard(message)):
+        # Preserve history on parser ambiguity, but do not claim a new parse.
+        print(f"VS edit {message_id}: unparsed; retained stored valid result for review")
+        return
     if existing and (not match or len(existing) != 1 or existing[0]["scores"] != match["scores"]):
         matches[:] = [m for m in matches if str(m.get("message_id")) != message_id]
         processed_message_ids.discard(message_id)
